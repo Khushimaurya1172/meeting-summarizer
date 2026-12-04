@@ -1,28 +1,42 @@
 import streamlit as st
-from groq import Groq
+from google import genai
+from google.genai import types
 from pydantic import BaseModel, Field
 import json
 import os
 import subprocess
 import tempfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 st.set_page_config(page_title="Agentic Meeting Summarizer", page_icon="🎙️", layout="wide")
 
 st.title("🎙️ Agentic Meeting Summarizer & Action Planner")
 st.markdown(
-    "Upload a meeting audio/video file or paste a transcript. Video is auto-converted to audio, transcribed, and processed by an AI agent to extract action items, draft a follow-up email, and create a calendar invite."
+    "Upload a meeting audio/video recording or paste a transcript. Video is auto-converted to audio, transcribed, and processed by an AI agent to extract action items, draft a follow-up email, and create a calendar invite."
 )
+
+default_key = ""
+try:
+    default_key = st.secrets.get("GEMINI_API_KEY", "")
+except Exception:
+    default_key = ""
 
 with st.sidebar:
     st.header("Configuration")
-    api_key = st.text_input("Enter Groq API Key", type="password", help="Get a free key at console.groq.com")
-    st.info("Pipeline: FFmpeg → Whisper-large-v3 → Multi-Step Action Agent (Llama-3.3-70b)")
+    api_key = st.text_input(
+        "Enter Gemini API Key",
+        value=default_key,
+        type="password",
+        help="Get a key at aistudio.google.com",
+    )
+    st.info("Pipeline: FFmpeg → Gemini Audio Transcription → 2-Step Action Agent")
+
 
 class ActionItem(BaseModel):
     task: str
     owner: str = Field(default="Team Lead")
     deadline: str = Field(default="Next 48 Hours")
+
 
 class AgentResult(BaseModel):
     executive_summary: str
@@ -33,6 +47,7 @@ class AgentResult(BaseModel):
     calendar_event_title: str
     calendar_event_description: str
 
+
 def extract_audio_from_video(video_bytes: bytes, suffix: str) -> bytes:
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_video:
         temp_video.write(video_bytes)
@@ -42,8 +57,19 @@ def extract_audio_from_video(video_bytes: bytes, suffix: str) -> bytes:
     try:
         subprocess.run(
             [
-                "ffmpeg", "-y", "-i", temp_video_path,
-                "-vn", "-acodec", "libmp3lame", "-ar", "16000", "-ac", "1", "-b:a", "64k",
+                "ffmpeg",
+                "-y",
+                "-i",
+                temp_video_path,
+                "-vn",
+                "-acodec",
+                "libmp3lame",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-b:a",
+                "64k",
                 temp_audio_path,
             ],
             check=True,
@@ -57,9 +83,11 @@ def extract_audio_from_video(video_bytes: bytes, suffix: str) -> bytes:
             if os.path.exists(path):
                 os.remove(path)
 
+
 def generate_ics(title: str, description: str) -> str:
-    start_time = (datetime.utcnow() + timedelta(days=1)).strftime("%Y%m%dT100000Z")
-    end_time = (datetime.utcnow() + timedelta(days=1)).strftime("%Y%m%dT103000Z")
+    now_utc = datetime.now(timezone.utc)
+    start_time = (now_utc + timedelta(days=1)).strftime("%Y%m%dT100000Z")
+    end_time = (now_utc + timedelta(days=1)).strftime("%Y%m%dT103000Z")
     clean_desc = description.replace("\n", " ").replace("\r", " ")
     return f"""BEGIN:VCALENDAR
 VERSION:2.0
@@ -72,8 +100,19 @@ DESCRIPTION:{clean_desc}
 END:VEVENT
 END:VCALENDAR"""
 
-def run_meeting_agent(client: Groq, transcript: str) -> AgentResult:
-    # Agent Step 1: Extract structured summary & raw action items
+
+def transcribe_audio_with_gemini(client: genai.Client, audio_bytes: bytes, mime_type: str) -> str:
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[
+            types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+            "Transcribe this meeting recording accurately into plain text.",
+        ],
+    )
+    return (response.text or "").strip()
+
+
+def run_meeting_agent(client: genai.Client, transcript: str) -> AgentResult:
     step1_prompt = f"""
     Extract a concise executive summary, key decisions, and action items (task, owner, deadline) from this transcript.
     Return strictly valid JSON with keys: executive_summary, key_decisions (list of strings), action_items (list of objects with task, owner, deadline).
@@ -81,19 +120,13 @@ def run_meeting_agent(client: Groq, transcript: str) -> AgentResult:
     Transcript:
     {transcript}
     """
-    resp1 = client.chat.completions.create(
-        messages=[
-            {"role": "system", "content": "You are a precise meeting analyst agent. Output strictly valid JSON."},
-            {"role": "user", "content": step1_prompt},
-        ],
-        model="llama-3.3-70b-versatile",
-        response_format={"type": "json_object"},
-        temperature=0.2,
+    resp1 = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=step1_prompt,
+        config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.2),
     )
-    draft = json.loads(resp1.choices[0].message.content)
+    draft = json.loads(resp1.text)
 
-    # Agent Step 2: Autonomous Reviewer & Action Executor Agent
-    # Checks missing owners/deadlines, assigns smart defaults, drafts email & calendar invite
     step2_prompt = f"""
     Review the extracted meeting data below. Act as an autonomous follow-up agent:
     1. If any action item lacks a clear owner or deadline, fill in a sensible owner/deadline and note that fix in 'agent_audit_note'.
@@ -105,7 +138,7 @@ def run_meeting_agent(client: Groq, transcript: str) -> AgentResult:
         "executive_summary": "string",
         "key_decisions": ["string"],
         "action_items": [{{"task": "string", "owner": "string", "deadline": "string"}}],
-        "agent_audit_note": "what the agent checked or completed automatically",
+        "agent_audit_note": "string",
         "follow_up_email": "string",
         "calendar_event_title": "string",
         "calendar_event_description": "string"
@@ -114,17 +147,13 @@ def run_meeting_agent(client: Groq, transcript: str) -> AgentResult:
     Extracted Data:
     {json.dumps(draft)}
     """
-    resp2 = client.chat.completions.create(
-        messages=[
-            {"role": "system", "content": "You are an autonomous executive assistant agent. Output strictly valid JSON."},
-            {"role": "user", "content": step2_prompt},
-        ],
-        model="llama-3.3-70b-versatile",
-        response_format={"type": "json_object"},
-        temperature=0.2,
+    resp2 = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=step2_prompt,
+        config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.2),
     )
-    final_data = json.loads(resp2.choices[0].message.content)
-    return AgentResult(**final_data)
+    return AgentResult(**json.loads(resp2.text))
+
 
 tab1, tab2 = st.tabs(["🎬 Upload Audio / Video", "📝 Paste Transcript"])
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
@@ -136,27 +165,22 @@ with tab1:
     )
     if media_file and st.button("Process & Run Agent", key="media_btn"):
         if not api_key:
-            st.error("Please enter your Groq API key in the sidebar.")
+            st.error("Please enter your Gemini API key in the sidebar or add GEMINI_API_KEY in Secrets.")
         else:
-            client = Groq(api_key=api_key)
+            client = genai.Client(api_key=api_key)
             file_ext = os.path.splitext(media_file.name)[1].lower()
             raw_bytes = media_file.read()
 
             if file_ext in VIDEO_EXTENSIONS:
                 with st.spinner("Converting video to audio (FFmpeg)..."):
                     audio_bytes = extract_audio_from_video(raw_bytes, file_ext)
-                    audio_name = os.path.splitext(media_file.name)[0] + ".mp3"
+                    mime_type = "audio/mp3"
             else:
                 audio_bytes = raw_bytes
-                audio_name = media_file.name
+                mime_type = media_file.type or "audio/mp3"
 
-            with st.spinner("Transcribing audio (Whisper)..."):
-                transcription = client.audio.transcriptions.create(
-                    file=(audio_name, audio_bytes),
-                    model="whisper-large-v3",
-                    response_format="text",
-                )
-                st.session_state["transcript"] = transcription
+            with st.spinner("Transcribing audio with Gemini..."):
+                st.session_state["transcript"] = transcribe_audio_with_gemini(client, audio_bytes, mime_type)
 
 with tab2:
     pasted_text = st.text_area(
@@ -166,7 +190,7 @@ with tab2:
     )
     if st.button("Run Agent on Transcript", key="text_btn"):
         if not api_key:
-            st.error("Please enter your Groq API key in the sidebar.")
+            st.error("Please enter your Gemini API key in the sidebar or add GEMINI_API_KEY in Secrets.")
         elif not pasted_text.strip():
             st.warning("Please paste a transcript first.")
         else:
@@ -178,8 +202,8 @@ if "transcript" in st.session_state and st.session_state["transcript"]:
         st.write(transcript)
 
     if api_key:
-        client = Groq(api_key=api_key)
-        with st.spinner("Running 2-step AI agent (Extraction + Audit & Action Generation)..."):
+        client = genai.Client(api_key=api_key)
+        with st.spinner("Running 2-step AI agent..."):
             result = run_meeting_agent(client, transcript)
 
         st.divider()
