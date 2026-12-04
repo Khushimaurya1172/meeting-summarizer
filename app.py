@@ -1,7 +1,7 @@
 import streamlit as st
-from google import genai
-from google.genai import types
+import requests
 from pydantic import BaseModel, Field
+import base64
 import json
 import os
 import subprocess
@@ -29,7 +29,7 @@ with st.sidebar:
         type="password",
         help="Get a key at aistudio.google.com",
     )
-    st.info("Pipeline: FFmpeg → Gemini Audio Transcription → 2-Step Action Agent")
+    st.info("Pipeline: FFmpeg → Gemini REST Audio Transcription → 2-Step Action Agent")
 
 
 class ActionItem(BaseModel):
@@ -101,18 +101,58 @@ END:VEVENT
 END:VCALENDAR"""
 
 
-def transcribe_audio_with_gemini(client: genai.Client, audio_bytes: bytes, mime_type: str) -> str:
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=[
-            types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
-            "Transcribe this meeting recording accurately into plain text.",
-        ],
-    )
-    return (response.text or "").strip()
+def call_gemini_rest(key: str, parts: list[dict], json_mode: bool = False) -> str:
+    clean_key = key.strip()
+    models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+    last_error = None
+
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        headers = {"x-goog-api-key": clean_key, "Content-Type": "application/json"}
+        payload = {
+            "contents": [{"parts": parts}],
+            "generationConfig": {"temperature": 0.2},
+        }
+        if json_mode:
+            payload["generationConfig"]["responseMimeType"] = "application/json"
+
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=120)
+            resp.raise_for_status()
+            data = resp.json()
+            candidates = data.get("candidates", [])
+            if not candidates:
+                raise RuntimeError(f"Empty response from Gemini API: {data}")
+            text_parts = [
+                p.get("text", "")
+                for p in candidates[0].get("content", {}).get("parts", [])
+                if "text" in p
+            ]
+            return "\n".join(text_parts).strip()
+        except requests.HTTPError as err:
+            status = err.response.status_code if err.response is not None else "unknown"
+            detail = err.response.text[:300] if err.response is not None else str(err)
+            last_error = f"HTTP {status} on {model}: {detail}"
+            if status in (404, 429, 500, 503):
+                continue
+            raise RuntimeError(last_error) from err
+
+    raise RuntimeError(f"Gemini request failed: {last_error}")
 
 
-def run_meeting_agent(client: genai.Client, transcript: str) -> AgentResult:
+def transcribe_audio_rest(key: str, audio_bytes: bytes, mime_type: str) -> str:
+    if not audio_bytes:
+        raise ValueError("Extracted audio is empty.")
+    safe_mime = mime_type if mime_type and mime_type.startswith("audio/") else "audio/mp3"
+    b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
+    parts = [
+        {"inlineData": {"mimeType": safe_mime, "data": b64_audio}},
+        {"text": "Transcribe this meeting recording accurately into plain text."},
+    ]
+    return call_gemini_rest(key, parts, json_mode=False)
+
+
+def run_meeting_agent_rest(key: str, transcript: str) -> AgentResult:
     step1_prompt = f"""
     Extract a concise executive summary, key decisions, and action items (task, owner, deadline) from this transcript.
     Return strictly valid JSON with keys: executive_summary, key_decisions (list of strings), action_items (list of objects with task, owner, deadline).
@@ -120,12 +160,8 @@ def run_meeting_agent(client: genai.Client, transcript: str) -> AgentResult:
     Transcript:
     {transcript}
     """
-    resp1 = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=step1_prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.2),
-    )
-    draft = json.loads(resp1.text)
+    raw1 = call_gemini_rest(key, [{"text": step1_prompt}], json_mode=True)
+    draft = json.loads(raw1)
 
     step2_prompt = f"""
     Review the extracted meeting data below. Act as an autonomous follow-up agent:
@@ -147,12 +183,8 @@ def run_meeting_agent(client: genai.Client, transcript: str) -> AgentResult:
     Extracted Data:
     {json.dumps(draft)}
     """
-    resp2 = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=step2_prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.2),
-    )
-    return AgentResult(**json.loads(resp2.text))
+    raw2 = call_gemini_rest(key, [{"text": step2_prompt}], json_mode=True)
+    return AgentResult(**json.loads(raw2))
 
 
 tab1, tab2 = st.tabs(["🎬 Upload Audio / Video", "📝 Paste Transcript"])
@@ -167,20 +199,22 @@ with tab1:
         if not api_key:
             st.error("Please enter your Gemini API key in the sidebar or add GEMINI_API_KEY in Secrets.")
         else:
-            client = genai.Client(api_key=api_key)
-            file_ext = os.path.splitext(media_file.name)[1].lower()
-            raw_bytes = media_file.read()
+            try:
+                file_ext = os.path.splitext(media_file.name)[1].lower()
+                raw_bytes = media_file.read()
 
-            if file_ext in VIDEO_EXTENSIONS:
-                with st.spinner("Converting video to audio (FFmpeg)..."):
-                    audio_bytes = extract_audio_from_video(raw_bytes, file_ext)
-                    mime_type = "audio/mp3"
-            else:
-                audio_bytes = raw_bytes
-                mime_type = media_file.type or "audio/mp3"
+                if file_ext in VIDEO_EXTENSIONS:
+                    with st.spinner("Converting video to audio (FFmpeg)..."):
+                        audio_bytes = extract_audio_from_video(raw_bytes, file_ext)
+                        mime_type = "audio/mp3"
+                else:
+                    audio_bytes = raw_bytes
+                    mime_type = media_file.type or "audio/mp3"
 
-            with st.spinner("Transcribing audio with Gemini..."):
-                st.session_state["transcript"] = transcribe_audio_with_gemini(client, audio_bytes, mime_type)
+                with st.spinner("Transcribing audio with Gemini..."):
+                    st.session_state["transcript"] = transcribe_audio_rest(api_key, audio_bytes, mime_type)
+            except Exception as exc:
+                st.error(f"Processing failed: {exc}")
 
 with tab2:
     pasted_text = st.text_area(
@@ -202,35 +236,37 @@ if "transcript" in st.session_state and st.session_state["transcript"]:
         st.write(transcript)
 
     if api_key:
-        client = genai.Client(api_key=api_key)
-        with st.spinner("Running 2-step AI agent..."):
-            result = run_meeting_agent(client, transcript)
+        try:
+            with st.spinner("Running 2-step AI agent..."):
+                result = run_meeting_agent_rest(api_key, transcript)
 
-        st.divider()
-        st.info(f"🤖 **Agent Audit:** {result.agent_audit_note}")
+            st.divider()
+            st.info(f"🤖 **Agent Audit:** {result.agent_audit_note}")
 
-        col1, col2 = st.columns(2)
-        with col1:
-            st.subheader("📌 Executive Summary")
-            st.write(result.executive_summary)
+            col1, col2 = st.columns(2)
+            with col1:
+                st.subheader("📌 Executive Summary")
+                st.write(result.executive_summary)
 
-            st.subheader("✅ Key Decisions")
-            for item in result.key_decisions:
-                st.markdown(f"- {item}")
+                st.subheader("✅ Key Decisions")
+                for item in result.key_decisions:
+                    st.markdown(f"- {item}")
 
-            st.subheader("🎯 Action Items")
-            if result.action_items:
-                st.table([a.model_dump() for a in result.action_items])
+                st.subheader("🎯 Action Items")
+                if result.action_items:
+                    st.table([a.model_dump() for a in result.action_items])
 
-        with col2:
-            st.subheader("✉️ Follow-Up Email Draft")
-            st.text_area("Copy & send:", value=result.follow_up_email, height=230)
+            with col2:
+                st.subheader("✉️ Follow-Up Email Draft")
+                st.text_area("Copy & send:", value=result.follow_up_email, height=230)
 
-            st.subheader("📅 Calendar Invite (.ics)")
-            ics_payload = generate_ics(result.calendar_event_title, result.calendar_event_description)
-            st.download_button(
-                label="⬇️ Download Calendar Invite",
-                data=ics_payload,
-                file_name="meeting_followup.ics",
-                mime="text/calendar",
-            )
+                st.subheader("📅 Calendar Invite (.ics)")
+                ics_payload = generate_ics(result.calendar_event_title, result.calendar_event_description)
+                st.download_button(
+                    label="⬇️ Download Calendar Invite",
+                    data=ics_payload,
+                    file_name="meeting_followup.ics",
+                    mime="text/calendar",
+                )
+        except Exception as exc:
+            st.error(f"Agent execution failed: {exc}")
