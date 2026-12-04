@@ -103,7 +103,7 @@ END:VCALENDAR"""
 
 def call_gemini_rest(key: str, parts: list[dict], json_mode: bool = False) -> str:
     clean_key = key.strip()
-    models = ["gemini-3.8-flash", "gemini-2.5-flash"]
+    models = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
     last_error = None
 
     for model in models:
